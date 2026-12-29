@@ -53,7 +53,6 @@ import jakarta.servlet.http.HttpSession;
 import org.apache.catalina.Globals;
 import org.apache.catalina.WebResource;
 import org.apache.catalina.WebResourceRoot;
-import org.apache.catalina.util.IOTools;
 import org.apache.juli.logging.Log;
 import org.apache.juli.logging.LogFactory;
 import org.apache.tomcat.util.compat.JrePlatform;
@@ -556,9 +555,7 @@ public final class CGIServlet extends HttpServlet {
             CGIRunner cgi = new CGIRunner(cgiEnv.getCommand(), cgiEnv.getEnvironment(), cgiEnv.getWorkingDirectory(),
                     cgiEnv.getParameters());
 
-            if ("POST".equals(req.getMethod())) {
-                cgi.setInput(req.getInputStream());
-            }
+            cgi.setInput(req.getInputStream());
             cgi.setResponse(res);
             cgi.run();
         } else {
@@ -1530,14 +1527,18 @@ public final class CGIServlet extends HttpServlet {
                 rt = Runtime.getRuntime();
                 proc = rt.exec(cmdAndArgs.toArray(new String[0]), mapToStringArray(env), wd);
 
-                String sContentLength = env.get("CONTENT_LENGTH");
-
-                if (!"".equals(sContentLength)) {
-                    commandsStdIn = new BufferedOutputStream(proc.getOutputStream());
-                    IOTools.flow(stdin, commandsStdIn);
-                    commandsStdIn.flush();
-                    commandsStdIn.close();
+                commandsStdIn = new BufferedOutputStream(proc.getOutputStream());
+                if (stdin != null) {
+                    sendInput(commandsStdIn);
                 }
+                try {
+                    commandsStdIn.close();
+                } catch (IOException ioe) {
+                    if (log.isDebugEnabled()) {
+                        log.debug(sm.getString("cgiServlet.runInputIncomplete"), ioe);
+                    }
+                }
+                commandsStdIn = null;
 
                 /*
                  * we want to wait for the process to exit, Process.waitFor() is useless in our situation; see
@@ -1640,6 +1641,13 @@ public final class CGIServlet extends HttpServlet {
                         log.warn(sm.getString("cgiServlet.runOutputStreamFail"), ioe);
                     }
                 }
+                if (commandsStdIn != null) {
+                    try {
+                        commandsStdIn.close();
+                    } catch (IOException ioe) {
+                        log.warn(sm.getString("cgiServlet.commandsStdInFail"), ioe);
+                    }
+                }
                 // Make sure the error stream reader has finished
                 if (errReaderThread != null) {
                     try {
@@ -1714,6 +1722,24 @@ public final class CGIServlet extends HttpServlet {
             }
 
             return statusCode;
+        }
+
+        /*
+         * The script may exit, or close its input, without reading the whole request body.
+         */
+        private void sendInput(OutputStream out) throws IOException {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = stdin.read(buf)) >= 0) {
+                try {
+                    out.write(buf, 0, n);
+                } catch (IOException ioe) {
+                    if (log.isDebugEnabled()) {
+                        log.debug(sm.getString("cgiServlet.runInputIncomplete"), ioe);
+                    }
+                    return;
+                }
+            }
         }
 
         private void sendToLog(BufferedReader rdr) {
